@@ -353,7 +353,7 @@ class ReaderActivity : Activity() {
     // --- navigation ------------------------------------------------------------------------
 
     /** [offset] < 0 opens the chapter on its last page. */
-    private fun loadChapter(index: Int, offset: Int, anchor: String? = null) {
+    private fun loadChapter(index: Int, offset: Int, anchor: String? = null, mark: Int = 0) {
         val b = book ?: return
         loading = true
         val w = page.contentWidth
@@ -370,6 +370,7 @@ class ReaderActivity : Activity() {
                 chapter = index
                 page.footerProvider = { off -> b.titleAt(index, off) }
                 page.setContent(text, start, b.chapterStarts(index))
+                if (mark > 0 && start >= 0) page.highlight(start, start + mark)
                 loading = false
                 if (overlayVisible && !scrubbing) syncScrubber()
             }
@@ -481,7 +482,16 @@ class ReaderActivity : Activity() {
 
     // --- search ----------------------------------------------------------------------------
 
-    private class Hit(val chapter: Int, val offset: Int, val snippet: String)
+    private class Hit(val chapter: Int, val offset: Int, val length: Int, val snippet: String)
+
+    /** The search text as a pattern in which any run of spaces, line breaks or non-breaking spaces matches any other. */
+    private fun searchRegex(query: String): Regex {
+        val body = query.trim().split(Regex("\\s+")).joinToString("[\\s\\u00A0\\u2000-\\u200B\\u202F\\u3000]+") { Regex.escape(it) }
+        // A space typed before or after the text means "a whole word": nothing letter-like may touch that side of the match.
+        val before = if (query.first().isWhitespace()) "(?<![\\p{L}\\p{N}])" else ""
+        val after = if (query.last().isWhitespace()) "(?![\\p{L}\\p{N}])" else ""
+        return Regex(before + body + after, RegexOption.IGNORE_CASE)
+    }
 
     /** Plain text of each chapter, filled in as searches need it (offsets match the pages: pictures are one character). */
     private val plainText = HashMap<Int, String>()
@@ -497,8 +507,8 @@ class ReaderActivity : Activity() {
         val dialog = AlertDialog.Builder(this).setTitle("Search this book").setView(box)
             .setPositiveButton("Search", null).setNegativeButton("Cancel", null).showLeaf()
         fun go() {
-            val q = input.text.toString().trim()
-            if (q.isEmpty()) return
+            val q = input.text.toString()   // not trimmed: a space before or after the word means "whole word"
+            if (q.isBlank()) return
             dialog.dismiss()
             runSearch(b, q)
         }
@@ -513,6 +523,7 @@ class ReaderActivity : Activity() {
         val progress = AlertDialog.Builder(this).setMessage("Searching…").setNegativeButton("Cancel") { _, _ -> searching++ }.showLeaf()
         progress.setCanceledOnTouchOutside(false)
         val w = page.contentWidth
+        val re = searchRegex(query)
         io.execute {
             val hits = ArrayList<Hit>()
             val max = 300
@@ -523,13 +534,14 @@ class ReaderActivity : Activity() {
                 }
                 var from = 0
                 while (hits.size < max) {
-                    val i = text.indexOf(query, from, ignoreCase = true)
-                    if (i < 0) break
+                    val m = re.find(text, from) ?: break
+                    val i = m.range.first
+                    val len = m.value.length
                     val a = (i - 35).coerceAtLeast(0)
-                    val e = (i + query.length + 55).coerceAtMost(text.length)
+                    val e = (i + len + 55).coerceAtMost(text.length)
                     val snip = text.substring(a, e).replace(Regex("\\s+"), " ").trim()
-                    hits += Hit(c, i, (if (a > 0) "… " else "") + snip + (if (e < text.length) " …" else ""))
-                    from = i + query.length
+                    hits += Hit(c, i, len, (if (a > 0) "… " else "") + snip + (if (e < text.length) " …" else ""))
+                    from = i + len
                 }
                 if (hits.size >= max) break
             }
@@ -546,14 +558,32 @@ class ReaderActivity : Activity() {
             Toast.makeText(this, "No matches for “$query”", Toast.LENGTH_SHORT).show()
             return
         }
-        val lines = hits.map { h -> "${b.chapterTitles[h.chapter]}\n${h.snippet}" }.toTypedArray()
+        val re = searchRegex(query)
+        val lines: Array<CharSequence> = hits.map { h ->
+            val title = b.chapterTitles[h.chapter]
+            val s = android.text.SpannableString("$title\n${h.snippet}")
+            var from = title.length + 1
+            while (true) {
+                val m = re.find(s, from) ?: break
+                val i = m.range.first
+                val e = m.range.last + 1
+                s.setSpan(android.text.style.BackgroundColorSpan(0xFFFFEB3B.toInt()), i, e, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                s.setSpan(android.text.style.ForegroundColorSpan(0xFF22301F.toInt()), i, e, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                s.setSpan(android.text.style.StyleSpan(android.graphics.Typeface.BOLD), i, e, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                from = e
+            }
+            s as CharSequence
+        }.toTypedArray()
         val title = if (hits.size >= 300) "300+ matches" else "${hits.size} match" + if (hits.size == 1) "" else "es"
         AlertDialog.Builder(this).setTitle(title)
             .setItems(lines) { _, which ->
                 val h = hits[which]
                 setOverlay(false)
                 val from = chapter to page.currentOffset
-                if (h.chapter == chapter) page.jumpToOffset(h.offset) else loadChapter(h.chapter, h.offset)
+                if (h.chapter == chapter) {
+                    page.jumpToOffset(h.offset)
+                    page.highlight(h.offset, h.offset + h.length)
+                } else loadChapter(h.chapter, h.offset, mark = h.length)
                 showBack(from)
             }
             .setNegativeButton("Close", null).showLeaf()
@@ -575,16 +605,23 @@ class ReaderActivity : Activity() {
     private fun lookUpSelection() {
         val t = selText ?: return
         io.execute {
-            val result = try { dictionary.lookup(t) } catch (e: Throwable) { null }
-            ui.post { if (!isFinishing) showDefinition(t, result) }
+            var failure: String? = null
+            val result = try { dictionary.lookup(t) } catch (e: Throwable) {
+                failure = if (e is java.io.FileNotFoundException) "this build of Leaflet doesn't include the dictionary file" else e.message
+                null
+            }
+            ui.post { if (!isFinishing) showDefinition(t, result, failure) }
         }
     }
 
-    private fun showDefinition(query: String, entries: List<DictEntry>?) {
+    private fun showDefinition(query: String, entries: List<DictEntry>?, failure: String? = null) {
         val posName = mapOf("n" to "noun", "v" to "verb", "a" to "adjective", "r" to "adverb")
         val sb = android.text.SpannableStringBuilder()
         fun span(s: Any, from: Int) = sb.setSpan(s, from, sb.length, android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-        if (entries == null) sb.append("The dictionary couldn't be opened.")
+        if (entries == null) {
+            sb.append("The dictionary couldn't be opened.")
+            if (failure != null) sb.append("\n\n(").append(failure).append(")")
+        }
         else if (entries.isEmpty()) sb.append("No entry for “").append(query.trim()).append("”.\n\nTry selecting a single word.")
         for (e in entries.orEmpty()) {
             if (sb.isNotEmpty()) sb.append("\n")

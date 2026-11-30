@@ -21,8 +21,8 @@ android {
         applicationId = "com.djcohen.leaflet"
         minSdk = 30
         targetSdk = 36
-        versionCode = 25
-        versionName = "1.10.1"
+        versionCode = 26
+        versionName = "1.10.2"
         // 64-bit phones only: keeps the bundled archive library (RAR/7z support) from bloating the APK.
         ndk { abiFilters += listOf("arm64-v8a") }
     }
@@ -60,6 +60,16 @@ android {
 
 kotlin {
     jvmToolchain(17)
+}
+
+// dict.db is not stored in git (see tools/build_dictionary.py). A release built without it installs fine but every
+// dictionary lookup fails, so refuse to build a release APK or bundle that is missing it.
+tasks.matching { it.name == "assembleRelease" || it.name == "bundleRelease" }.configureEach {
+    doFirst {
+        check(file("src/main/assets/dict.db").exists()) {
+            "app/src/main/assets/dict.db is missing: build it first with tools/build_dictionary.py (see the README)."
+        }
+    }
 }
 
 dependencies {

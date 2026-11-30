@@ -159,7 +159,19 @@ class PageView(context: Context) : View(context) {
     fun selectedText(): String? =
         if (selStart in 0 until selEnd && selEnd <= text.length) text.subSequence(selStart, selEnd).toString().replace('￼', ' ').trim().ifEmpty { null } else null
 
+    // A search match: shown after jumping to a hit, until the page is turned or something else is selected.
+    private var hlStart = -1
+    private var hlEnd = -1
+    private val hlPaint = Paint().apply { color = 0xAAFFEB3B.toInt(); style = Paint.Style.FILL }
+    private val hlPath = Path()
+
+    fun highlight(start: Int, end: Int) {
+        hlStart = start; hlEnd = end
+        invalidate()
+    }
+
     fun clearSelection() {
+        if (hlStart >= 0) { hlStart = -1; hlEnd = -1; invalidate() }
         if (selStart < 0) return
         selStart = -1; selEnd = -1; dragging = 0
         onSelection?.invoke(null)
@@ -677,6 +689,10 @@ class PageView(context: Context) : View(context) {
         val originY = (insetT + vMargin).toFloat()
         canvas.translate(originX, originY - top)
         canvas.clipRect(0f, top.toFloat(), contentWidth.toFloat(), bottom.toFloat())
+        if (hlStart in 0 until hlEnd.coerceAtMost(text.length)) {
+            l.getSelectionPath(hlStart, hlEnd.coerceAtMost(text.length), hlPath)
+            canvas.drawPath(hlPath, hlPaint)
+        }
         if (withSelection && selStart in 0 until selEnd) {
             l.getSelectionPath(selStart, selEnd, selPath)
             canvas.drawPath(selPath, selPaint)

@@ -160,6 +160,8 @@ class AudioService : Service() {
         prepared = false
         val mp = MediaPlayer()
         player = mp
+        // Keep the CPU awake while playing with the screen off, so playback isn't cut off mid-chapter.
+        try { mp.setWakeMode(applicationContext, android.os.PowerManager.PARTIAL_WAKE_LOCK) } catch (_: Throwable) { }
         mp.setAudioAttributes(
             AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build(),
         )
@@ -215,14 +217,15 @@ class AudioService : Service() {
 
     // --- transport --------------------------------------------------------------------------
 
-    fun play() {
+    /** [haveFocus]: called because audio focus just came back, so don't ask for it again (a refusal would leave us paused). */
+    fun play(haveFocus: Boolean = false) {
         val b = book ?: return
         pausedForSilence = false
         if (wantPlay) return
         // Pressing play at the very end starts the audiobook again.
         val atEnd = trackIndex == b.tracks.size - 1 && prepared && positionMs() >= b.tracks[trackIndex].durationMs - 1500
         if (atEnd) prepareTrack(0, 0)
-        if (!requestFocus()) return
+        if (!haveFocus && !requestFocus()) return
         if (rewindOnPlay) { rewindOnPlay = false; if (!atEnd) seekOverall((overallMs() - interruptRewindMs).coerceAtLeast(0)) }
         wantPlay = true
         try { startService(Intent(this, AudioService::class.java)) } catch (_: Throwable) { }
@@ -250,7 +253,9 @@ class AudioService : Service() {
         try { if (prepared) player?.pause() } catch (_: Throwable) { }
         saveNow()
         if (!keepFocus) abandonFocus()
-        leaveForeground()
+        // During a short interruption (a notification, a call) stay a foreground service, otherwise the system can stop the
+        // service while it waits and playback never comes back.
+        if (!keepFocus) leaveForeground()
         updateSession()
         onChange?.invoke()
     }
@@ -416,7 +421,7 @@ class AudioService : Service() {
                 when (change) {
                     AudioManager.AUDIOFOCUS_LOSS -> { if (wantPlay) rewindOnPlay = true; pause() }
                     AudioManager.AUDIOFOCUS_LOSS_TRANSIENT, AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> if (wantPlay) { pause(keepFocus = true); resumeAfterFocus = true; rewindOnPlay = true }
-                    AudioManager.AUDIOFOCUS_GAIN -> if (resumeAfterFocus) { resumeAfterFocus = false; play() }
+                    AudioManager.AUDIOFOCUS_GAIN -> if (resumeAfterFocus) { resumeAfterFocus = false; play(haveFocus = true) }
                 }
             }, handler)
             .build()
