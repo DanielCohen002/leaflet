@@ -57,7 +57,15 @@
         <service
             android:name=".AudioService"
             android:foregroundServiceType="mediaPlayback"
-            android:exported="false" />
+            android:exported="true">
+            <!-- Lets Android Auto list the audiobook shelf and play from it (onGetRoot only admits the car UI and the system). -->
+            <intent-filter>
+                <action android:name="android.media.browse.MediaBrowserService" />
+            </intent-filter>
+        </service>
+        <meta-data
+            android:name="com.google.android.gms.car.application"
+            android:resource="@xml/automotive_app_desc" />
         <!-- No networking components anywhere in this app. -->
 
         <activity

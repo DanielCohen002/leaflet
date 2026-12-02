@@ -4,7 +4,6 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -13,13 +12,18 @@ import android.graphics.drawable.Icon
 import android.media.AudioAttributes
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaDescription
 import android.media.MediaMetadata
 import android.media.MediaPlayer
 import android.media.PlaybackParams
 import android.media.session.MediaSession
 import android.media.session.PlaybackState
 import android.net.Uri
+import android.media.browse.MediaBrowser
 import android.os.Binder
+import android.os.Bundle
+import android.os.Process
+import android.service.media.MediaBrowserService
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
@@ -30,10 +34,12 @@ import android.widget.Toast
  * Plays an audiobook in the background with a notification and lock-screen controls. The player screen binds to it to
  * show and change what is playing. Position, speed and bookmarks are saved through [AudioLibrary].
  */
-class AudioService : Service() {
+class AudioService : MediaBrowserService() {
     inner class LocalBinder : Binder() { val service: AudioService get() = this@AudioService }
     private val binder = LocalBinder()
-    override fun onBind(intent: Intent?): IBinder = binder
+    /** Android Auto / the system browse the shelf through MediaBrowserService's own binder; the player screen uses ours. */
+    override fun onBind(intent: Intent?): IBinder? =
+        if (intent?.action == SERVICE_INTERFACE) super.onBind(intent) else binder
 
     private lateinit var lib: AudioLibrary
     private lateinit var audio: AudioManager
@@ -84,9 +90,22 @@ class AudioService : Service() {
                 override fun onFastForward() = skip(lib.skipForwardSec * 1000L)
                 override fun onRewind() = skip(-lib.skipBackSec * 1000L)
                 override fun onSeekTo(pos: Long) = seekOverall(pos)
+                override fun onPlayFromMediaId(mediaId: String?, extras: Bundle?) {
+                    val id = mediaId?.removePrefix("b:") ?: return
+                    lib.book(id)?.let { open(it); play() }
+                }
+                override fun onPlayFromSearch(query: String?, extras: Bundle?) {
+                    val all = lib.books()
+                    val q = query?.trim().orEmpty()
+                    val hit = (if (q.isEmpty()) null else all.firstOrNull { it.title.contains(q, ignoreCase = true) })
+                        ?: all.firstOrNull { lib.lastPlayed(it.id) > 0 } ?: all.firstOrNull()
+                    hit?.let { open(it); play() }
+                }
+                override fun onPrepare() { if (book == null) lib.books().firstOrNull()?.let { open(it) } }
             })
             isActive = true
         }
+        sessionToken = session.sessionToken
         registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), RECEIVER_NOT_EXPORTED)
         lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
         registerReceiver(volumeWatcher, IntentFilter("android.media.VOLUME_CHANGED_ACTION"), RECEIVER_NOT_EXPORTED)
@@ -133,6 +152,38 @@ class AudioService : Service() {
         session.release()
         abandonFocus()
         super.onDestroy()
+    }
+
+    // --- browsing (Android Auto) -------------------------------------------------------------
+
+    override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot? {
+        val trusted = clientUid == Process.myUid() || clientUid == Process.SYSTEM_UID || clientPackageName in TRUSTED_CLIENTS
+        return if (trusted) BrowserRoot("f:", null) else null
+    }
+
+    override fun onLoadChildren(parentId: String, result: Result<MutableList<MediaBrowser.MediaItem>>) {
+        val path = parentId.removePrefix("f:")
+        val shelf = lib.shelf(path)
+        val items = ArrayList<MediaBrowser.MediaItem>()
+        for ((name, count) in shelf.folders) {
+            val full = if (path.isEmpty()) name else "$path/$name"
+            items += MediaBrowser.MediaItem(
+                MediaDescription.Builder().setMediaId("f:$full").setTitle(name)
+                    .setSubtitle(if (count == 1) "1 audiobook" else "$count audiobooks").build(),
+                MediaBrowser.MediaItem.FLAG_BROWSABLE,
+            )
+        }
+        for (b in shelf.books) {
+            val icon = lib.loadCover(b)?.let { c ->
+                val k = 160f / maxOf(c.width, c.height)
+                if (k < 1f) android.graphics.Bitmap.createScaledBitmap(c, (c.width * k).toInt().coerceAtLeast(1), (c.height * k).toInt().coerceAtLeast(1), true) else c
+            }
+            items += MediaBrowser.MediaItem(
+                MediaDescription.Builder().setMediaId("b:${b.id}").setTitle(b.title).setIconBitmap(icon).build(),
+                MediaBrowser.MediaItem.FLAG_PLAYABLE,
+            )
+        }
+        result.sendResult(items)
     }
 
     // --- loading ----------------------------------------------------------------------------
@@ -511,6 +562,11 @@ class AudioService : Service() {
     companion object {
         private const val CHANNEL = "playback"
         private const val NOTIFICATION_ID = 7
+        /** Only the car UI, the system and the assistant may browse and control playback; other apps are refused. */
+        private val TRUSTED_CLIENTS = setOf(
+            "com.google.android.projection.gearhead", "com.google.android.googlequicksearchbox",
+            "com.google.android.mediasimulator", "com.android.systemui", "com.google.android.autosimulator",
+        )
         const val ACTION_TOGGLE = "com.djcohen.leaflet.TOGGLE"
         const val ACTION_BACK = "com.djcohen.leaflet.BACK"
         const val ACTION_FORWARD = "com.djcohen.leaflet.FORWARD"
