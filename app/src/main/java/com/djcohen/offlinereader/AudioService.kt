@@ -82,7 +82,7 @@ class AudioService : MediaBrowserService() {
 
         session = MediaSession(this, "Leaflet audiobook").apply {
             setCallback(object : MediaSession.Callback() {
-                override fun onPlay() = play()
+                override fun onPlay() { openLastPlayed(); play() }
                 override fun onPause() = pause()
                 override fun onStop() = stopAll()
                 override fun onSkipToNext() = nextTrack()
@@ -101,13 +101,25 @@ class AudioService : MediaBrowserService() {
                         ?: all.firstOrNull { lib.lastPlayed(it.id) > 0 } ?: all.firstOrNull()
                     hit?.let { open(it); play() }
                 }
-                override fun onPrepare() { if (book == null) lib.books().firstOrNull()?.let { open(it) } }
+                override fun onPrepare() { openLastPlayed() }
+                override fun onCustomAction(action: String, extras: Bundle?) {
+                    when (action) {
+                        ACTION_BACK -> skip(-lib.skipBackSec * 1000L)
+                        ACTION_FORWARD -> skip(lib.skipForwardSec * 1000L)
+                        ACTION_PREV_CHAPTER -> previousTrack()
+                        ACTION_NEXT_CHAPTER -> nextTrack()
+                        ACTION_SPEED -> cycleSpeed()
+                        ACTION_SLEEP -> cycleSleep()
+                    }
+                }
             })
             isActive = true
         }
         sessionToken = session.sessionToken
         registerReceiver(noisy, IntentFilter(AudioManager.ACTION_AUDIO_BECOMING_NOISY), RECEIVER_NOT_EXPORTED)
         lastVolume = audio.getStreamVolume(AudioManager.STREAM_MUSIC)
+        // Have the book last played on the phone loaded and paused, so Android Auto opens straight to it.
+        handler.post { openLastPlayed() }
         registerReceiver(volumeWatcher, IntentFilter("android.media.VOLUME_CHANGED_ACTION"), RECEIVER_NOT_EXPORTED)
     }
 
@@ -158,10 +170,21 @@ class AudioService : MediaBrowserService() {
 
     override fun onGetRoot(clientPackageName: String, clientUid: Int, rootHints: Bundle?): BrowserRoot? {
         val trusted = clientUid == Process.myUid() || clientUid == Process.SYSTEM_UID || clientPackageName in TRUSTED_CLIENTS
-        return if (trusted) BrowserRoot("f:", null) else null
+        if (!trusted) return null
+        // The car asks for a "recent" root to resume what was playing last; give it the last-played book on its own.
+        val recent = rootHints?.getBoolean(BrowserRoot.EXTRA_RECENT, false) == true
+        return BrowserRoot(if (recent) "r:" else "f:", null)
     }
 
     override fun onLoadChildren(parentId: String, result: Result<MutableList<MediaBrowser.MediaItem>>) {
+        if (parentId == "r:") {
+            val all = lib.books()
+            val b = all.firstOrNull { lib.lastPlayed(it.id) > 0 } ?: all.firstOrNull()
+            result.sendResult(if (b == null) mutableListOf() else mutableListOf(
+                MediaBrowser.MediaItem(MediaDescription.Builder().setMediaId("b:${b.id}").setTitle(b.title).build(), MediaBrowser.MediaItem.FLAG_PLAYABLE),
+            ))
+            return
+        }
         val path = parentId.removePrefix("f:")
         val shelf = lib.shelf(path)
         val items = ArrayList<MediaBrowser.MediaItem>()
@@ -187,6 +210,13 @@ class AudioService : MediaBrowserService() {
     }
 
     // --- loading ----------------------------------------------------------------------------
+
+    /** If nothing is loaded yet, load the audiobook most recently played (paused, at its remembered place). */
+    private fun openLastPlayed() {
+        if (book != null) return
+        val all = lib.books()
+        (all.firstOrNull { lib.lastPlayed(it.id) > 0 } ?: all.firstOrNull())?.let { open(it) }
+    }
 
     /** Make [b] the current audiobook, at its remembered place. Does nothing if it already is. */
     fun open(b: Audiobook) {
@@ -498,15 +528,42 @@ class AudioService : MediaBrowserService() {
                 .apply { lib.loadCover(b)?.let { putBitmap(MediaMetadata.METADATA_KEY_ART, it) } }
                 .build(),
         )
+        // The car shows just play/pause and the timed skips (custom buttons, with the chosen seconds drawn on them).
         val actions = PlaybackState.ACTION_PLAY or PlaybackState.ACTION_PAUSE or PlaybackState.ACTION_PLAY_PAUSE or
-            PlaybackState.ACTION_SKIP_TO_NEXT or PlaybackState.ACTION_SKIP_TO_PREVIOUS or PlaybackState.ACTION_FAST_FORWARD or
-            PlaybackState.ACTION_REWIND or PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP
+            PlaybackState.ACTION_SEEK_TO or PlaybackState.ACTION_STOP
+        // No standard previous/next, so the car puts the timed skips in those spots.
         session.setPlaybackState(
             PlaybackState.Builder().setActions(actions)
+                .addCustomAction(customSkip(ACTION_BACK, "Back ${lib.skipBackSec} seconds", "auto_back_${lib.skipBackSec}", R.drawable.ic_replay))
+                .addCustomAction(customSkip(ACTION_FORWARD, "Forward ${lib.skipForwardSec} seconds", "auto_fwd_${lib.skipForwardSec}", R.drawable.ic_forward))
                 .setState(if (wantPlay) PlaybackState.STATE_PLAYING else PlaybackState.STATE_PAUSED, overallMs(), if (wantPlay) speed else 0f, SystemClock.elapsedRealtime())
                 .build(),
         )
         if (inForeground) (getSystemService(NOTIFICATION_SERVICE) as NotificationManager).notify(NOTIFICATION_ID, notification())
+    }
+
+    /** Speed button in the car: step up through the usual speeds, wrapping round to the slowest. */
+    private fun cycleSpeed() {
+        val steps = floatArrayOf(0.5f, 0.75f, 1f, 1.25f, 1.5f, 1.75f, 2f, 2.5f, 3f)
+        setSpeed(steps.firstOrNull { it > speed + 0.001f } ?: steps.first())
+    }
+
+    /** Sleep button in the car: 15, 30, 45, 60 minutes, end of chapter, then off. */
+    private fun cycleSleep() {
+        val minutes = intArrayOf(15, 30, 45, 60)
+        val left = if (sleepEnd > 0) (sleepEnd - SystemClock.elapsedRealtime()) / 60_000L + 1 else -1L
+        when {
+            sleepAtOverall >= 0 -> cancelSleep()
+            left < 0 -> sleepIn(minutes[0])
+            else -> minutes.firstOrNull { it >= left }?.let { i -> minutes.getOrNull(minutes.indexOf(i) + 1)?.let { sleepIn(it) } ?: sleepAtEndOfSection() } ?: sleepAtEndOfSection()
+        }
+        updateSession()
+    }
+
+    /** A skip button for the car screen, drawn with the chosen number of seconds on it. */
+    private fun customSkip(id: String, label: String, iconName: String, fallback: Int): PlaybackState.CustomAction {
+        val icon = resources.getIdentifier(iconName, "drawable", packageName).takeIf { it != 0 } ?: fallback
+        return PlaybackState.CustomAction.Builder(id, label, icon).build()
     }
 
     private fun action(icon: Int, label: String, action: String, code: Int): Notification.Action =
@@ -570,6 +627,10 @@ class AudioService : MediaBrowserService() {
         const val ACTION_TOGGLE = "com.djcohen.leaflet.TOGGLE"
         const val ACTION_BACK = "com.djcohen.leaflet.BACK"
         const val ACTION_FORWARD = "com.djcohen.leaflet.FORWARD"
+        const val ACTION_PREV_CHAPTER = "com.djcohen.leaflet.PREV_CHAPTER"
+        const val ACTION_NEXT_CHAPTER = "com.djcohen.leaflet.NEXT_CHAPTER"
+        const val ACTION_SPEED = "com.djcohen.leaflet.SPEED"
+        const val ACTION_SLEEP = "com.djcohen.leaflet.SLEEP"
         const val ACTION_STOP = "com.djcohen.leaflet.STOP"
     }
 }
