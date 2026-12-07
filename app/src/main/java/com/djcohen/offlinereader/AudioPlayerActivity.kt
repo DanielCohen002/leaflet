@@ -254,6 +254,16 @@ class AudioPlayerActivity : Activity() {
             actions.addView(v, LinearLayout.LayoutParams(0, -2, 1f))
         }
         column.addView(actions, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(10) })
+        column.addView(TextView(this).apply {
+            text = "⌂  Back to bookshelf"; textSize = 15f; setTextColor(FOREST); gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            background = rounded(0xFF6CC070.toInt(), 24)
+            setPadding(dp(20), dp(12), dp(20), dp(12))
+            setOnClickListener {
+                startActivity(Intent(this@AudioPlayerActivity, LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                finish()
+            }
+        }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(14) })
         partsAction.visibility = if (b.tracks.size > 1) View.VISIBLE else View.GONE
         chaptersAction.visibility = if (chapters.isNotEmpty()) View.VISIBLE else View.GONE
 

@@ -3,6 +3,7 @@ package com.djcohen.offlinereader
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Color
+import android.content.Intent
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -103,15 +104,30 @@ class ReaderActivity : Activity() {
         bottomBar.addView(scrubber, LinearLayout.LayoutParams(-1, -2))
         val buttonRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         bottomBar.addView(buttonRow, LinearLayout.LayoutParams(-1, -2))
-        fun barButton(label: String, action: () -> Unit) = Button(this).apply {
+        fun barButton(label: String, weight: Float = 1f, action: () -> Unit) = Button(this).apply {
             text = label; isAllCaps = false; setOnClickListener { action() }
-            buttonRow.addView(this, LinearLayout.LayoutParams(0, -2, 1f))
+            // Tight padding / no minimum width so "Chapters" fits on one line instead of clipping.
+            minWidth = 0; minimumWidth = 0; maxLines = 1; textSize = 14f
+            setPadding(dp(4), paddingTop, dp(4), paddingBottom)
+            buttonRow.addView(this, LinearLayout.LayoutParams(0, -2, weight))
         }
-        barButton("‹") { skipChapter(-1) }
+        barButton("‹", 0.6f) { skipChapter(-1) }
         barButton("Chapters") { showChapters() }
         barButton("Search") { showSearch() }
         barButton("Aa") { showSettings() }
-        barButton("›") { skipChapter(1) }
+        barButton("›", 0.6f) { skipChapter(1) }
+        val shelfRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        bottomBar.addView(shelfRow, LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(4) })
+        Button(this).apply {
+            text = "⌂  Back to bookshelf"; isAllCaps = false; textSize = 14f
+            setTextColor(0xFF1E3A2A.toInt())
+            background = android.graphics.drawable.GradientDrawable().apply { setColor(0xFF6CC070.toInt()); cornerRadius = dp(8).toFloat() }
+            setOnClickListener {
+                startActivity(Intent(this@ReaderActivity, LibraryActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+                finish()
+            }
+            shelfRow.addView(this, LinearLayout.LayoutParams(-1, -2))
+        }
         root.addView(bottomBar, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM))
         backChip = TextView(this).apply {
             text = "\u21A9  Back to where you were"
