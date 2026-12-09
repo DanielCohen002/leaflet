@@ -409,6 +409,10 @@ class LibraryActivity : Activity() {
 
     /** Show the list or the grid (or the welcome message if there are no books), and set the toggle's icon. */
     private fun applyMode() {
+        // A background refresh must not rearrange the shelves while one is being slid in by a swipe; endSlide calls this again.
+        if (swipeDragging) return
+        // Never leave a shelf pushed off to the side or faded out by an interrupted slide.
+        for (v in shelfViews(true) + shelfViews(false)) { if (v.translationX != 0f) v.translationX = 0f; if (v.alpha != 1f) v.alpha = 1f }
         val audioTabNow = library.audioTab
         val useGrid = if (audioTabNow) library.audioGridMode else library.gridMode
         toggle.setImageResource(if (useGrid) R.drawable.ic_view_list else R.drawable.ic_view_grid)
@@ -657,7 +661,9 @@ class LibraryActivity : Activity() {
             selector = ColorDrawable(Color.TRANSPARENT)
             setPadding(dp(16), dp(8), dp(16), dp(16))
             clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             overScrollMode = View.OVER_SCROLL_NEVER
+            isScrollingCacheEnabled = false   // a data refresh in the middle of a fling can leave the cached picture blank
         }
         empty = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -686,7 +692,9 @@ class LibraryActivity : Activity() {
             selector = ColorDrawable(Color.TRANSPARENT)
             setPadding(dp(16), dp(8), dp(16), dp(16))
             clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             overScrollMode = View.OVER_SCROLL_NEVER
+            isScrollingCacheEnabled = false   // a data refresh in the middle of a fling can leave the cached picture blank
             adapter = gridAdapter
             setOnItemClickListener { _, _, pos, _ -> openBook(entries[pos]) }
             setOnItemLongClickListener { _, _, pos, _ -> showOptions(entries[pos]); true }
@@ -700,7 +708,9 @@ class LibraryActivity : Activity() {
             selector = ColorDrawable(Color.TRANSPARENT)
             setPadding(dp(16), dp(8), dp(16), dp(16))
             clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             overScrollMode = View.OVER_SCROLL_NEVER
+            isScrollingCacheEnabled = false   // a data refresh in the middle of a fling can leave the cached picture blank
             adapter = audioAdapter
             setOnItemClickListener { _, _, pos, _ -> if (selected.isNotEmpty()) toggleSelect(audioRows[pos]) else openAudioRow(audioRows[pos]) }
             setOnItemLongClickListener { _, _, pos, _ -> toggleSelect(audioRows[pos]); true }
@@ -715,7 +725,9 @@ class LibraryActivity : Activity() {
             selector = ColorDrawable(Color.TRANSPARENT)
             setPadding(dp(16), dp(8), dp(16), dp(16))
             clipToPadding = false
+            scrollBarStyle = View.SCROLLBARS_OUTSIDE_OVERLAY
             overScrollMode = View.OVER_SCROLL_NEVER
+            isScrollingCacheEnabled = false   // a data refresh in the middle of a fling can leave the cached picture blank
             adapter = audioGridAdapter
             setOnItemClickListener { _, _, pos, _ -> if (selected.isNotEmpty()) toggleSelect(audioRows[pos]) else openAudioRow(audioRows[pos]) }
             setOnItemLongClickListener { _, _, pos, _ -> toggleSelect(audioRows[pos]); true }
@@ -744,8 +756,9 @@ class LibraryActivity : Activity() {
             elevation = dp(6).toFloat(); alpha = 0f; visibility = View.GONE
         }
         shelfHost.addView(pullBubble, FrameLayout.LayoutParams(dp(46), dp(46), Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        for (v in listOf(list, grid, empty)) pullToRefresh(v, refreshBooks)
-        for (v in listOf(audioList, audioGrid, audioEmpty)) pullToRefresh(v) { syncAudio() }
+        for (v in listOf(list, grid, empty)) pullToRefresh(v, { syncing }, refreshBooks)
+        for (v in listOf(audioList, audioGrid, audioEmpty)) pullToRefresh(v, { syncingAudio }) { syncAudio() }
+        watchScrolling()
         setContentView(root)
 
         root.setOnApplyWindowInsetsListener { v, insets ->
@@ -756,21 +769,58 @@ class LibraryActivity : Activity() {
 
         intent?.takeIf { it.action == Intent.ACTION_VIEW }?.data?.let { importUris(listOf(it), openFirst = true) }
 
-        // Opening the app (not coming back to it) goes straight to the book you were reading.
-        if (savedInstanceState == null && !autoOpenDone && intent?.action != Intent.ACTION_VIEW && !intent.getBooleanExtra(EXTRA_NO_AUTO_OPEN, false) && !library.shelfAudio) {
-            autoOpenDone = true
-            // Backing out of the reopened book lands on the Books shelf (a book is not an audiobook).
-            library.lastOpened()?.let { library.audioTab = false; openBook(it) }
+        // Opening the app (not coming back to it) goes straight to whatever you had open last, book or audiobook.
+        if (savedInstanceState == null && intent?.action != Intent.ACTION_VIEW && !intent.getBooleanExtra(EXTRA_NO_AUTO_OPEN, false)) {
+            val book = library.lastOpened()
+            val audio = audioLib.books().maxByOrNull { audioLib.lastPlayed(it.id) }?.takeIf { audioLib.lastPlayed(it.id) > 0 }
+            if (audio != null && (book == null || audioLib.lastPlayed(audio.id) > library.lastReadTime(book))) {
+                library.audioTab = true; library.shelfAudio = true
+                startActivity(Intent(this, AudioPlayerActivity::class.java).putExtra(AudioPlayerActivity.EXTRA_ID, audio.id))
+            } else if (book != null) {
+                // Backing out of the reopened book lands on the Books shelf (a book is not an audiobook).
+                library.audioTab = false; library.shelfAudio = false; openBook(book)
+            }
         }
+    }
+
+    override fun onPause() {
+        ui.removeCallbacks(healLoop)
+        super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        ui.removeCallbacks(healLoop); ui.postDelayed(healLoop, 80)
         refresh()
         if (library.syncFolder != null && System.currentTimeMillis() - lastSync > 60_000) syncFolder(quiet = true)
     }
 
+    private var refreshPending = false
+
+    /** Changing the rows of a list in the middle of a fling is what leaves it blank, so wait until it has stopped. */
+    private fun shelfMoving() = listOf<android.widget.AbsListView>(list, grid, audioList, audioGrid)
+        .any { it.visibility == View.VISIBLE && (scrollStates[it] ?: android.widget.AbsListView.OnScrollListener.SCROLL_STATE_IDLE) != android.widget.AbsListView.OnScrollListener.SCROLL_STATE_IDLE }
+
+    private val scrollStates = HashMap<android.widget.AbsListView, Int>()
+
+    private fun watchScrolling() {
+        for (v in listOf<android.widget.AbsListView>(list, grid, audioList, audioGrid)) {
+            v.setOnScrollListener(object : android.widget.AbsListView.OnScrollListener {
+                override fun onScrollStateChanged(view: android.widget.AbsListView, state: Int) {
+                    scrollStates[view] = state
+                    healShelves()
+                    if (state == android.widget.AbsListView.OnScrollListener.SCROLL_STATE_IDLE && refreshPending) { refreshPending = false; refresh() }
+                }
+                override fun onScroll(view: android.widget.AbsListView, first: Int, visible: Int, total: Int) {
+                    // A very fast fling can strip every row off the grid. Ask for a fresh layout straight away, in the same frame.
+                    if (visible == 0 && total > 0 && view.visibility == View.VISIBLE) rebuildNow(view)
+                }
+            })
+        }
+    }
+
     private fun refresh() {
+        if (shelfMoving()) { refreshPending = true; return }
         entries = library.entries()
         audioBooks = audioLib.books()
         rebuildAudioRows()
@@ -781,6 +831,56 @@ class LibraryActivity : Activity() {
         applyMode()
         fillMissingTitles()
         fillMissingCovers()
+        ui.postDelayed({ healShelves() }, 350)
+    }
+
+    /**
+     * A refresh in the middle of a fling can leave a shelf on screen with items but no rows built, which looks like a blank page.
+     * Giving the view its adapter again makes it lay the rows out afresh.
+     */
+    private fun healShelves() {
+        if (swipeDragging) return
+        val shelves = listOf<Pair<android.widget.AbsListView, android.widget.ListAdapter>>(list to adapter, grid to gridAdapter, audioList to audioAdapter, audioGrid to audioGridAdapter)
+        for ((v, a) in shelves) {
+            if (v.visibility == View.VISIBLE && v.width > 0 && a.count > 0 && v.childCount == 0) {
+                android.util.Log.w("LeafletBlank", "healing ${v.javaClass.simpleName}: count=${a.count} children=${v.childCount} first=${v.firstVisiblePosition} " +
+                    "scroll=${scrollStates[v]} syncing=$syncing syncingAudio=$syncingAudio pending=$refreshPending drag=$swipeDragging " +
+                    "size=${v.width}x${v.height} tx=${v.translationX} ty=${v.translationY} alpha=${v.alpha} layoutReq=${v.isLayoutRequested} " +
+                    "bubble=${pullBubble.visibility} entries=${entries.size} audioRows=${audioRows.size}")
+                val tries = (healTries[v] ?: 0) + 1
+                healTries[v] = tries
+                if (tries == 1) { v.requestLayout() }     // usually enough, and keeps the scroll position
+                else {
+                    when (v) { is ListView -> v.adapter = a; is GridView -> v.adapter = a }
+                    v.visibility = View.GONE; v.visibility = View.VISIBLE   // the same nudge a list/grid switch gives
+                    v.requestLayout()
+                }
+            } else healTries[v] = 0
+        }
+    }
+
+    /** Lay the rows out again right now (not next frame), so a stripped grid is never drawn empty. */
+    private var rebuilding = false
+
+    private fun rebuildNow(v: android.widget.AbsListView) {
+        if (rebuilding) return
+        rebuilding = true
+        try {
+            if (v.width > 0 && v.height > 0) {
+                v.measure(View.MeasureSpec.makeMeasureSpec(v.width, View.MeasureSpec.EXACTLY), View.MeasureSpec.makeMeasureSpec(v.height, View.MeasureSpec.EXACTLY))
+                v.layout(v.left, v.top, v.right, v.bottom)
+            }
+        } catch (_: Throwable) { v.requestLayout() }
+        finally { rebuilding = false }
+    }
+
+    private val healTries = HashMap<android.widget.AbsListView, Int>()
+
+    private val healLoop = object : Runnable {
+        override fun run() {
+            if (refreshPending && !shelfMoving()) { refreshPending = false; refresh() }
+            healShelves(); ui.postDelayed(this, 80)
+        }
     }
 
     private var fillingTitles = false
@@ -818,7 +918,7 @@ class LibraryActivity : Activity() {
             choices += Choice("Sync a folder", "Pick a folder like Books and Leaflet keeps it in step") { pickFolder() }
         } else {
             val name = FolderSync.label(folder)
-            choices += Choice("Sync “$name” now", "Add new books and drop the ones you deleted there") { syncFolder(quiet = false) }
+            choices += Choice("Sync “$name” now", "Add new books and drop the ones you deleted there") { if (syncing) toast("Still looking. Wait for the current check to finish.") else syncFolder(quiet = false) }
             choices += Choice("Choose a different folder", "Replace “$name” as the synced folder") { pickFolder() }
             choices += Choice("Stop syncing “$name”", "Books already added stay in Leaflet") {
                 library.syncFolder = null
@@ -828,13 +928,17 @@ class LibraryActivity : Activity() {
         showChoices("Add books", choices)
     }
 
+    /** Where the folder picker should open: the first of these folders on the phone's storage that exists, else the first name. */
+    private fun startFolder(vararg names: String): Uri {
+        val root = android.os.Environment.getExternalStorageDirectory()
+        val pick = names.firstOrNull { java.io.File(root, it).isDirectory } ?: names.first()
+        return DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:$pick")
+    }
+
     private fun pickFolder() {
         val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
             // Open the picker at the Books folder if there is one; the user just taps "Use this folder".
-            putExtra(
-                DocumentsContract.EXTRA_INITIAL_URI,
-                DocumentsContract.buildDocumentUri("com.android.externalstorage.documents", "primary:Books"),
-            )
+            putExtra(DocumentsContract.EXTRA_INITIAL_URI, startFolder("Books", "Documents/Books", "Download/Books", "eBooks", "Ebooks"))
             addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
         }
         @Suppress("DEPRECATION")
@@ -852,6 +956,7 @@ class LibraryActivity : Activity() {
         val tree = library.syncFolder?.let { Uri.parse(it) } ?: return
         if (syncing) return
         syncing = true
+        android.util.Log.w("LeafletBlank", "sync start quiet=$quiet")
         lastSync = System.currentTimeMillis()
         if (!quiet) {
             // A sync you ask for brings back everything that is in the folder but not in Leaflet, even books you removed.
@@ -909,6 +1014,7 @@ class LibraryActivity : Activity() {
             val needsConfirm = gone.size >= 4 && gone.size * 2 > syncedBefore
             ui.post {
                 syncing = false
+                android.util.Log.w("LeafletBlank", "sync done added=$added gone=${gone.size}")
                 if (lostAccess) {
                     library.syncFolder = null
                     toast("Leaflet can no longer read that folder. Choose it again from Add books.")
@@ -1032,6 +1138,8 @@ class LibraryActivity : Activity() {
             },
             Choice(if (audioLib.syncFolder == null) "Choose a folder" else "Choose a different folder", "Every audio file in it becomes an audiobook, kept in its folders. Pull down on the shelf to check it for changes.") {
                 val i = Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
+                    // Open at the Audiobooks folder if there is one (Android's own name for it, then common variants).
+                    putExtra(DocumentsContract.EXTRA_INITIAL_URI, startFolder("Audiobooks", "Audiobook", "Audio Books", "Music/Audiobooks", "Documents/Audiobooks", "Download/Audiobooks"))
                     addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
                 }
                 @Suppress("DEPRECATION")
@@ -1125,7 +1233,7 @@ class LibraryActivity : Activity() {
      * arrow turning as you pull. Pull past the arming depth (you feel a tick) and let go: the bubble holds there and
      * spins while the search runs, then pops back up. Let go early and it just springs back.
      */
-    private fun pullToRefresh(v: View, onRefresh: () -> Unit) {
+    private fun pullToRefresh(v: View, busy: () -> Boolean, onRefresh: () -> Unit) {
         var startY = 0f
         var tracking = false
         var armed = false
@@ -1180,7 +1288,8 @@ class LibraryActivity : Activity() {
                     }
                 }
                 android.view.MotionEvent.ACTION_UP -> {
-                    if (armed && tracking) { spinWhileSearching(); onRefresh() }
+                    if (armed && tracking && busy()) { retract(); toast("Still looking. Wait for the current check to finish.") }
+                    else if (armed && tracking) { spinWhileSearching(); onRefresh() }
                     else if (pullBubble.visibility == View.VISIBLE) retract()
                     armed = false; tracking = false
                 }
@@ -1255,7 +1364,6 @@ class LibraryActivity : Activity() {
     }
 
     companion object {
-        private var autoOpenDone = false
         const val EXTRA_NO_AUTO_OPEN = "no_auto_open"
         private const val REQ_PICK = 1
         private const val REQ_FOLDER = 2
