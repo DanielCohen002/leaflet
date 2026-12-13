@@ -9,6 +9,8 @@
         android:pivotX="54"
         android:pivotY="56"
         android:rotation="-45"
+        android:translateX="-3.9"
+        android:translateY="3.45"
         android:scaleX="1.2"
         android:scaleY="1.2">
         <!-- leaf half -->

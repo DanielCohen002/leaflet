@@ -9,6 +9,8 @@
         android:pivotX="54"
         android:pivotY="56"
         android:rotation="-45"
+        android:translateX="-2.985"
+        android:translateY="0.855"
         android:scaleX="0.92"
         android:scaleY="0.92">
 
